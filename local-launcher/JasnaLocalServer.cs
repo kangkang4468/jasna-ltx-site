@@ -1,16 +1,22 @@
 using System;
+using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Sockets;
+using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
+using System.Web.Script.Serialization;
 
 class JasnaLocalServer
 {
     static string Root;
     static int Port;
+    static bool NoBrowser;
     static readonly object ConsoleLock = new object();
+    static readonly object UpdateLock = new object();
 
     static void Main(string[] args)
     {
@@ -23,6 +29,10 @@ class JasnaLocalServer
             {
                 int.TryParse(args[i + 1], out Port);
                 i++;
+            }
+            else if (args[i] == "-no-browser")
+            {
+                NoBrowser = true;
             }
             else if (!args[i].StartsWith("-"))
             {
@@ -42,13 +52,16 @@ class JasnaLocalServer
         Log("网站目录: " + Root);
         Log("关闭这个黑窗口即可停止服务");
 
-        try
+        if (!NoBrowser)
         {
-            Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
-        }
-        catch (Exception ex)
-        {
-            Log("自动打开浏览器失败，请手动复制地址访问: " + ex.Message);
+            try
+            {
+                Process.Start(new ProcessStartInfo(url) { UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                Log("自动打开浏览器失败，请手动复制地址访问: " + ex.Message);
+            }
         }
 
         while (true)
@@ -74,7 +87,7 @@ class JasnaLocalServer
         try
         {
             client.ReceiveTimeout = 5000;
-            client.SendTimeout = 15000;
+            client.SendTimeout = 180000;
             NetworkStream ns = client.GetStream();
 
             byte[] buf = new byte[8192];
@@ -94,9 +107,22 @@ class JasnaLocalServer
             string[] parts = firstLine.Split(' ');
             if (parts.Length < 2) return;
             string method = parts[0].ToUpperInvariant();
-            string rawUrl = parts[1];
+            string fullUrl = parts[1];
+            string rawUrl = fullUrl;
             int q = rawUrl.IndexOf('?');
             if (q >= 0) rawUrl = rawUrl.Substring(0, q);
+
+            if (method == "POST" && rawUrl == "/api/update")
+            {
+                bool dry = fullUrl.IndexOf("dry=1", StringComparison.OrdinalIgnoreCase) >= 0;
+                HandleUpdate(ns, dry);
+                return;
+            }
+            if (method == "GET" && rawUrl == "/api/status")
+            {
+                HandleStatus(ns);
+                return;
+            }
 
             string rel = Uri.UnescapeDataString(rawUrl);
             rel = rel.Replace('/', Path.DirectorySeparatorChar).Replace('\\', Path.DirectorySeparatorChar);
@@ -140,6 +166,236 @@ class JasnaLocalServer
         {
             try { client.Close(); } catch { }
         }
+    }
+
+    static void HandleStatus(NetworkStream ns)
+    {
+        string updated = "";
+        try
+        {
+            var ser = NewSerializer();
+            var d = ser.Deserialize<Dictionary<string, object>>(
+                File.ReadAllText(Path.Combine(Root, "data", "movies.json"), Encoding.UTF8));
+            if (d != null && d.ContainsKey("updated_at")) updated = Convert.ToString(d["updated_at"]);
+        }
+        catch { }
+        SendJson(ns, "{\"data\":{\"updated_at\":" + Quote(updated) + "}}");
+    }
+
+    static void HandleUpdate(NetworkStream ns, bool dry)
+    {
+        lock (UpdateLock)
+        {
+            try
+            {
+                string json = FetchRemoteData();
+                if (string.IsNullOrEmpty(json))
+                {
+                    SendJson(ns, "{\"ok\":false,\"error\":\"无法从 GitHub 获取最新数据（网络不可达）\"}");
+                    return;
+                }
+
+                JavaScriptSerializer ser = NewSerializer();
+                Dictionary<string, object> remote = ser.Deserialize<Dictionary<string, object>>(json);
+                if (remote == null || !remote.ContainsKey("items"))
+                {
+                    SendJson(ns, "{\"ok\":false,\"error\":\"远端数据格式异常\"}");
+                    return;
+                }
+
+                string localPath = Path.Combine(Root, "data", "movies.json");
+                Dictionary<string, object> local = ser.Deserialize<Dictionary<string, object>>(
+                    File.ReadAllText(localPath, Encoding.UTF8));
+                if (local == null || !local.ContainsKey("items"))
+                {
+                    SendJson(ns, "{\"ok\":false,\"error\":\"本地数据格式异常\"}");
+                    return;
+                }
+
+                IList remoteItems = remote["items"] as IList ?? new object[0];
+                IList localItems = local["items"] as IList ?? new object[0];
+
+                var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (object o in localItems)
+                {
+                    var d = o as Dictionary<string, object>;
+                    if (d != null && d.ContainsKey("code")) known.Add(Convert.ToString(d["code"]));
+                }
+
+                var fresh = new List<object>();
+                int covers = 0;
+                foreach (object o in remoteItems)
+                {
+                    var d = o as Dictionary<string, object>;
+                    if (d == null) continue;
+                    string code = d.ContainsKey("code") ? Convert.ToString(d["code"]) : "";
+                    if (string.IsNullOrEmpty(code) || known.Contains(code)) continue;
+                    string cover = d.ContainsKey("cover") ? Convert.ToString(d["cover"]) : "";
+                    // 只有 GitHub 同步器写入的 /api/img 条目才是新条目；静态封面的旧条目跳过
+                    if (cover.IndexOf("/api/img") < 0) continue;
+
+                    if (dry)
+                    {
+                        if (cover.IndexOf("/api/img?w=900") < 0) covers++;
+                    }
+                    else
+                    {
+                        if (d.ContainsKey("cover")) d["cover"] = LocalizeImage(Convert.ToString(d["cover"]), ref covers);
+                        if (d.ContainsKey("shot")) d["shot"] = LocalizeImage(Convert.ToString(d["shot"]), ref covers);
+                    }
+                    fresh.Add(d);
+                    known.Add(code);
+                }
+
+                int total = localItems.Count + fresh.Count;
+                if (!dry && fresh.Count > 0)
+                {
+                    var list = new List<object>();
+                    foreach (object old in localItems) list.Add(old);
+                    list.InsertRange(0, fresh);
+                    local["items"] = list.ToArray();
+                    local["updated_at"] = DateTime.UtcNow.ToString("yyyy-MM-ddTHH:mm:ss.fffZ");
+                    if (local.ContainsKey("nyaa") && local["nyaa"] is Dictionary<string, object>)
+                    {
+                        var nyaa = (Dictionary<string, object>)local["nyaa"];
+                        long added = 0;
+                        if (nyaa.ContainsKey("added")) long.TryParse(Convert.ToString(nyaa["added"]), out added);
+                        nyaa["added"] = added + fresh.Count;
+                    }
+                    File.WriteAllText(localPath, ser.Serialize(local), new UTF8Encoding(false));
+                }
+
+                SendJson(ns, "{\"ok\":true,\"dry\":" + (dry ? "true" : "false") +
+                    ",\"newItems\":" + fresh.Count + ",\"coversDownloaded\":" + covers +
+                    ",\"total\":" + total + "}");
+            }
+            catch (Exception ex)
+            {
+                SendJson(ns, "{\"ok\":false,\"error\":" + Quote(ex.Message) + "}");
+            }
+        }
+    }
+
+    static JavaScriptSerializer NewSerializer()
+    {
+        var ser = new JavaScriptSerializer();
+        ser.MaxJsonLength = int.MaxValue;
+        ser.RecursionLimit = 200;
+        return ser;
+    }
+
+    static string FetchRemoteData()
+    {
+        string bust = DateTime.UtcNow.ToString("yyyyMMddHHmmss");
+        string[] urls = new string[] {
+            "https://raw.githubusercontent.com/kangkang4468/jasna-ltx-site/main/data/movies.json",
+            "https://fastly.jsdelivr.net/gh/kangkang4468/jasna-ltx-site@main/data/movies.json?v=" + bust,
+            "https://cdn.jsdelivr.net/gh/kangkang4468/jasna-ltx-site@main/data/movies.json?v=" + bust
+        };
+        for (int i = 0; i < urls.Length; i++)
+        {
+            try
+            {
+                byte[] b = HttpGet(urls[i], i == 0 ? 12000 : 90000);
+                Log("已从 " + new Uri(urls[i]).Host + " 拉取最新数据 " + b.Length + " 字节");
+                return Encoding.UTF8.GetString(b);
+            }
+            catch (Exception ex)
+            {
+                Log("拉取远端数据失败 (" + new Uri(urls[i]).Host + "): " + ex.Message);
+            }
+        }
+        return "";
+    }
+
+    static byte[] HttpGet(string url, int timeout)
+    {
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = "GET";
+        req.Timeout = timeout;
+        req.ReadWriteTimeout = timeout;
+        req.UserAgent = "Mozilla/5.0";
+        req.Accept = "application/json,text/plain,*/*";
+        using (var resp = (HttpWebResponse)req.GetResponse())
+        using (var ms = new MemoryStream())
+        {
+            resp.GetResponseStream().CopyTo(ms);
+            return ms.ToArray();
+        }
+    }
+
+    static string LocalizeImage(string val, ref int downloaded)
+    {
+        if (string.IsNullOrEmpty(val) || val.IndexOf("/api/img") < 0) return val;
+        int qi = val.IndexOf('?');
+        string qs = qi >= 0 ? val.Substring(qi + 1) : "";
+        string u = "", w = "360", h = "None";
+        foreach (string pair in qs.Split('&'))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq < 0) continue;
+            string k = Uri.UnescapeDataString(pair.Substring(0, eq));
+            string v = Uri.UnescapeDataString(pair.Substring(eq + 1));
+            if (k == "u") u = v;
+            else if (k == "w") w = v;
+            else if (k == "h") h = v;
+        }
+        if (string.IsNullOrEmpty(u)) return val;
+        if (w == "900") return u;   // 长截图保持原站直链
+
+        string key = Md5Hex(u + "|" + w + "|" + h).Substring(0, 12);
+        string rel = "covers/" + key + ".webp";
+        string full = Path.Combine(Root, "covers", key + ".webp");
+        if (!File.Exists(full) || new FileInfo(full).Length < 100)
+        {
+            try
+            {
+                string wurl = "https://wsrv.nl/?w=" + w;
+                if (h != "None") wurl += "&h=" + h + "&fit=cover";
+                wurl += "&output=webp&q=80&url=" + Uri.EscapeDataString(u);
+                byte[] b = HttpGet(wurl, 45000);
+                Directory.CreateDirectory(Path.GetDirectoryName(full));
+                File.WriteAllBytes(full, b);
+                downloaded++;
+            }
+            catch (Exception ex)
+            {
+                Log("封面下载失败 (" + key + "): " + ex.Message);
+            }
+        }
+        return File.Exists(full) ? rel : u;
+    }
+
+    static string Md5Hex(string s)
+    {
+        using (var md5 = MD5.Create())
+        {
+            byte[] hash = md5.ComputeHash(Encoding.UTF8.GetBytes(s));
+            var sb = new StringBuilder(hash.Length * 2);
+            foreach (byte b in hash) sb.Append(b.ToString("x2"));
+            return sb.ToString();
+        }
+    }
+
+    static string Quote(string s)
+    {
+        return new JavaScriptSerializer().Serialize(s ?? "");
+    }
+
+    static void SendJson(NetworkStream ns, string json)
+    {
+        byte[] body = Encoding.UTF8.GetBytes(json);
+        string header =
+            "HTTP/1.1 200 OK\r\n" +
+            "Content-Type: application/json; charset=utf-8\r\n" +
+            "Content-Length: " + body.Length + "\r\n" +
+            "Cache-Control: no-store\r\n" +
+            "Connection: close\r\n" +
+            "\r\n";
+        byte[] h = Encoding.ASCII.GetBytes(header);
+        ns.Write(h, 0, h.Length);
+        ns.Write(body, 0, body.Length);
+        ns.Flush();
     }
 
     static void SendError(NetworkStream ns, int code, string msg)
