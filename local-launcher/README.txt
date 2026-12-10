@@ -28,15 +28,19 @@ Jasna-LTX 本地一键启动（Win11 免开发环境）
 ------------------
 页面顶部「增量更新」按钮只在本地启动时出现，GitHub Pages 上会自动隐藏。
 点一次会做这些事（不会覆盖你已有的收藏/已看标记，它们存在浏览器里）：
-1. 从 GitHub 仓库 main 分支读取最新的 data/movies.json（依次尝试 raw.githubusercontent.com、jsDelivr 镜像）。
-2. 只挑出番号尚未在本地存在、且封面是 /api/img 代理地址的新条目。
-3. 把新封面下载成 covers/ 下的本地 WebP（已有文件直接复用，不重复下载），长截图保留原站直链。
-4. 写回本地 data/movies.json，页面自动刷新即可看到新作品。
+1. 直接抓 JavDB 列表页（首页、SIRO、GANA），提取番号、标题、封面、发布日期和评分，一次最多补 20 部新番号。
+2. 本地已有的番号只刷新有变动的标题/日期/评分，不会重复添加；新封面下载到 covers/ 目录并转为本地 WebP。
+3. 如果 JavDB 暂时连不上，会自动回退到 GitHub 同步结果：读取仓库 main/data/movies.json 中的新条目并补本地封面。
+4. 写回本地 data/movies.json，页面自动刷新即可看到最新番号信息。整个过程不需要装 Python。
 
-注意：这个按钮依赖 GitHub 仓库里已经跑过一次同步（.github/workflows/sync.yml）。
-如果仓库里还没有新数据，按钮会提示「新增 0 部，已是最新」。想让仓库产生新数据，
-可在 GitHub 网页打开本仓库 → Actions → 「Jasna LTX 数据自动更新」→ Run workflow 手动跑一次；
-之后定时同步会继续维护。整个过程不需要在你的 Win11 电脑上装 Python。
+网络说明
+--------
+JavDB 主站 javdb.com 在部分网络下打不开；程序会自动依次尝试 javdb570.com / javdb581.com / javdb582.com 镜像。
+如果你必须通过代理才能访问，可以不用 bat，手动带代理参数启动：
+
+  JasnaLocalServer.exe -proxy http://127.0.0.1:7890 "E:\个人源码\jasna-ltx-site"
+
+（普通双击启动不用管代理参数；端口仍可用 -port 指定。）
 
 文件说明
 --------
