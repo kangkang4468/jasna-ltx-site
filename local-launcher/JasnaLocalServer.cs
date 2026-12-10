@@ -39,6 +39,7 @@ class JasnaLocalServer
         try { ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | SecurityProtocolType.Tls11; } catch { }
 
         string rootArg = AppDomain.CurrentDomain.BaseDirectory;
+        bool rootExplicit = false;
         for (int i = 0; i < args.Length; i++)
         {
             if (args[i] == "-port" && i + 1 < args.Length)
@@ -58,10 +59,16 @@ class JasnaLocalServer
             else if (!args[i].StartsWith("-"))
             {
                 rootArg = args[i];
+                rootExplicit = true;
             }
         }
 
         Root = Path.GetFullPath(rootArg).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        if (!rootExplicit && !File.Exists(Path.Combine(Root, "index.html")))
+        {
+            string probeParent = Directory.GetParent(Root.TrimEnd(Path.DirectorySeparatorChar)).FullName;
+            if (File.Exists(Path.Combine(probeParent, "index.html"))) Root = probeParent + Path.DirectorySeparatorChar;
+        }
 
         DataFile = Path.Combine(Root, "data", "movies.json");
         if (!File.Exists(DataFile))
