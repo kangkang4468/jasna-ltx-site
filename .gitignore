@@ -9,3 +9,7 @@ scripts/temp*
 .wrangler/
 dist/
 .dev.vars
+.idea/
+_site/
+scripts/_analyze_tmp.py
+scripts/_probe_tmp.py

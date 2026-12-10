@@ -69,12 +69,23 @@ def find_shot(code):
 
 
 def proxy_wrap(u, w=360, h=500):
-    """把外链图片转成本站代理地址（避免浏览器 ORB 拦截）"""
+    """把外链图片转成本站代理地址（避免浏览器 ORB 拦截）。
+
+    GitHub Pages 只能托管静态文件，没有 Pages Functions；设置环境变量
+    GITHUB_PAGES=1 时改为直接输出 wsrv.nl 图片地址（长截图走原站）。
+    """
     import urllib.parse
     if not u or "/api/img" in u:
         return u
     if "jdbstatic.com" not in u and "javfree.me" not in u:
         return u
+    if os.environ.get("GITHUB_PAGES") == "1":
+        if "javfree.me" in u:          # wsrv.nl 取不到这个站，浏览器直连即可
+            return u
+        q = "https://wsrv.nl/?w=%d&output=webp&q=80&url=" % w
+        if h and w == 360:
+            q = "https://wsrv.nl/?w=%d&h=%d&fit=cover&output=webp&q=80&url=" % (w, h)
+        return q + urllib.parse.quote(u, safe="")
     q = "/api/img?w=%d&u=" % w
     if h and w == 360:
         q = "/api/img?w=%d&h=%d&u=" % (w, h)

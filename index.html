@@ -429,6 +429,8 @@ body.xd-only-sub .card:not([data-xd-sub]){display:none!important}
     var anchor = rand.nextSibling;
     rand.parentElement.insertBefore(upd, anchor);
     rand.parentElement.insertBefore(sub, upd.nextSibling);
+    // GitHub Pages 是纯静态托管，没有 /api/sync 接口，隐藏手动更新按钮
+    if (location.hostname.endsWith('github.io')) upd.style.display = 'none';
 
     var t = document.createElement('div'); t.id = 'xd-tip';
     if (!document.getElementById('xd-tip')) document.body.appendChild(t);
