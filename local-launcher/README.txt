@@ -28,10 +28,11 @@ Jasna-LTX 本地一键启动（Win11 免开发环境）
 ------------------
 页面顶部「增量更新」按钮只在本地启动时出现，GitHub Pages 上会自动隐藏。
 点一次会做这些事（不会覆盖你已有的收藏/已看标记，它们存在浏览器里）：
-1. 直接抓 JavDB 列表页（首页、SIRO、GANA），提取番号、标题、封面、发布日期和评分，一次最多补 20 部新番号。
-2. 本地已有的番号只刷新有变动的标题/日期/评分，不会重复添加；新封面下载到 covers/ 目录并转为本地 WebP。
-3. 如果 JavDB 暂时连不上，会自动回退到 GitHub 同步结果：读取仓库 main/data/movies.json 中的新条目并补本地封面。
-4. 写回本地 data/movies.json，页面自动刷新即可看到最新番号信息。整个过程不需要装 Python。
+1. 只处理 Jasna-LTX 去马赛克番号：候选番号优先来自 Nyaa 的 LTX 种子（sukebei.nyaa.si，q=LTX），不足时再从 JavDB 列表页补充，一次最多补 20 部。
+2. 每个候选番号都会校验去马赛克图 https://cf.javfree.me/HLIC/<番号>-demosaic.jpeg 是否存在（返回图片才收录，404 直接跳过，网络不可达计入 unreachable）；标题/封面/日期/评分仍从 JavDB 列表页提取，Nyaa 种子链接写入 link 字段。
+3. 本地已有的番号只刷新有变动的标题/日期/评分/去马赛克图，不会重复添加；新封面下载到 covers/ 目录并转为本地 WebP。
+4. 如果 Nyaa/JavDB/去马赛克图服务暂时连不上，会回退到 GitHub 同步结果，但只取 data/movies.json 里已经带 -demosaic.jpeg 去马赛克图的番号。
+5. 写回本地 data/movies.json，页面自动刷新即可看到最新番号信息。整个过程不需要装 Python。
 
 网络说明
 --------

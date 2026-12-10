@@ -414,7 +414,7 @@ body.xd-only-sub .card:not([data-xd-sub]){display:none!important}
 
     var upd = document.createElement('button');
     upd.id = 'xd-upd'; upd.type = 'button';
-    upd.title = '从 JavDB 抓取最新番号、标题、封面、日期和评分（增量；失败时回退 GitHub）'; upd.setAttribute('aria-label', '抓取最新增量');
+    upd.title = '只抓取 Jasna-LTX 去马赛克番号：Nyaa LTX 种子 + JavDB 元数据，逐个校验去马赛克图（增量）'; upd.setAttribute('aria-label', '抓取 LTX 去马赛克增量');
     upd.innerHTML = ICON_UPD + '<span>增量更新</span>';
 
     var sub = document.createElement('button');
@@ -453,7 +453,7 @@ body.xd-only-sub .card:not([data-xd-sub]){display:none!important}
       fetch('/api/update', {method:'POST'}).then(function(r){ return r.json(); }).then(function(j){
         if (j && j.ok){
           var extra = (j.newItems || j.refreshed) ? ('，即将刷新页面') : ('，已是最新');
-          tip('完成：新增 ' + j.newItems + ' 部，刷新 ' + (j.refreshed || 0) + ' 部，新封面 ' + j.coversDownloaded + ' 张' + extra, 6000);
+          tip('完成：新增 ' + j.newItems + ' 部，刷新 ' + (j.refreshed || 0) + ' 部，新封面 ' + j.coversDownloaded + ' 张，无去马赛克跳过 ' + (j.skippedNoDemosaic || 0) + '，不可达 ' + (j.unreachable || 0) + extra, 6000);
           if (j.newItems > 0 || j.refreshed > 0){
             setTimeout(function(){ location.reload(); }, 1500);
           } else {
