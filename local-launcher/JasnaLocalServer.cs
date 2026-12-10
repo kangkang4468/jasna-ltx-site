@@ -15,6 +15,7 @@ using System.Web.Script.Serialization;
 class JasnaLocalServer
 {
     static string Root;
+    static string DataFile;
     static int Port;
     static bool NoBrowser;
     static string ProxyUrl = "";
@@ -61,6 +62,13 @@ class JasnaLocalServer
         }
 
         Root = Path.GetFullPath(rootArg).TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+
+        DataFile = Path.Combine(Root, "data", "movies.json");
+        if (!File.Exists(DataFile))
+        {
+            string parent = Directory.GetParent(Root.TrimEnd(Path.DirectorySeparatorChar)).FullName;
+            DataFile = Path.Combine(parent, "data", "movies.json");
+        }
 
         TcpListener listener = new TcpListener(IPAddress.Loopback, Port);
         listener.Start();
@@ -174,7 +182,7 @@ class JasnaLocalServer
         {
             var ser = NewSerializer();
             var d = ser.Deserialize<Dictionary<string, object>>(
-                File.ReadAllText(Path.Combine(Root, "data", "movies.json"), Encoding.UTF8));
+                File.ReadAllText(DataFile, Encoding.UTF8));
             if (d != null && d.ContainsKey("updated_at")) updated = Convert.ToString(d["updated_at"]);
         }
         catch { }
@@ -187,7 +195,7 @@ class JasnaLocalServer
         {
             try
             {
-                string localPath = Path.Combine(Root, "data", "movies.json");
+                string localPath = DataFile;
                 JavaScriptSerializer ser = NewSerializer();
                 Dictionary<string, object> local = ser.Deserialize<Dictionary<string, object>>(
                     File.ReadAllText(localPath, Encoding.UTF8));
@@ -212,7 +220,7 @@ class JasnaLocalServer
                 // 1) 主路径：LTX 候选（Nyaa 种子 + JavDB 列表）逐个校验去马赛克图，只收录有去马赛克图的番号
                 try
                 {
-                    source = "ltx:javdb+nyaa+demosaic";
+                    source = "javdb:detail";
                     ScrapeJavdb(localItems, known, dry, 20, ref covers, out refreshed, fresh,
                                 out skipped, out unreachable);
                     Log("LTX 去马赛克抓取：新增 " + fresh.Count + "，刷新 " + refreshed +
@@ -276,92 +284,44 @@ class JasnaLocalServer
         }
     }
 
-    // ---------- Jasna-LTX 专属增量：Nyaa LTX 种子 + JavDB 元数据 + 去马赛克校验 ----------
-    static readonly string[] NyaaUrls = new string[] {
-        "https://sukebei.nyaa.si/?page=rss&q=LTX&c=2_2&f=0",
-        "https://sukebei.nyaa.si/?page=rss&q=LTX",
-        "https://nyaa.si/?page=rss&q=LTX&c=2_2&f=0"
-    };
-    const string DemosaicBase = "https://cf.javfree.me/HLIC/";
+    // ---------- 原作者逻辑：JavDB 列表 -> 详情页全字段 -> 去马赛克长图作为可选字段 ----------
+    static string[] JavListPaths = new string[] { "/", "/video_codes/SIRO", "/video_codes/GANA" };
 
     static void ScrapeJavdb(IList localItems, HashSet<string> known, bool dry, int maxAdd,
                             ref int covers, out int refreshed, List<object> fresh,
                             out int skipped, out int unreachable)
     {
         refreshed = 0; skipped = 0; unreachable = 0;
-        int checkedCnt = 0;
 
-        // JavDB 元数据（番号 -> 标题/封面/日期/评分）
-        var meta = BuildJavdbMeta();
+        List<string> vids = CollectJavdbVids();
+        if (vids.Count == 0) throw new Exception("无法获取 JavDB 列表页");
 
-        // 候选优先来自 Nyaa 的 LTX 种子，其次才是 JavDB 列表
-        var nyaa = ScrapeNyaaCandidates();
-        var order = new List<string>();
-        foreach (var n in nyaa) if (!order.Contains(n["code"])) order.Add(n["code"]);
-        foreach (var k in meta.Keys) if (!order.Contains(k)) order.Add(k);
-        if (order.Count == 0) throw new Exception("没有找到任何候选番号（Nyaa 与 JavDB 都不可用）");
-
-        foreach (string code in order)
+        foreach (string vid in vids)
         {
             if (fresh.Count >= maxAdd) break;
-            if (checkedCnt >= 24) break;
-            checkedCnt++;
 
-            string shot = DemosaicBase + code.ToUpperInvariant() + "-demosaic.jpeg";
-            string dres = CheckDemosaic(code);
-            if (dres == "unreachable") { unreachable++; continue; }
-            if (dres == "no") { skipped++; continue; }
+            string html = "", baseUrl = "";
+            foreach (string b in JavBases)
+            {
+                try
+                {
+                    string tmp = Encoding.UTF8.GetString(HttpGet(b + "/v/" + vid, 30000, "over18=1"));
+                    if (tmp.Length > 20000 && tmp.IndexOf("movie-panel-info", StringComparison.OrdinalIgnoreCase) >= 0)
+                    { html = tmp; baseUrl = b; break; }
+                }
+                catch { }
+            }
+            if (string.IsNullOrEmpty(html)) { unreachable++; continue; }
 
-            string title = "", date = "", url = "", coverOrig = "";
-            double score = 0; int votes = 0;
-            Dictionary<string, object> m = null;
-            if (meta.ContainsKey(code)) m = meta[code] as Dictionary<string, object>;
-            if (m != null)
-            {
-                title = Val(m, "title"); date = Val(m, "date");
-                url = Val(m, "url"); coverOrig = Val(m, "_coverOrig");
-                double.TryParse(Val(m, "score"), NumberStyles.Any, CultureInfo.InvariantCulture, out score);
-                int.TryParse(Val(m, "votes"), out votes);
-            }
-            else
-            {
-                foreach (var n in nyaa)
-                    if (n["code"] == code) { title = n["title"]; break; }
-                url = NyaaUrls[0].Split(new string[] { "?" }, StringSplitOptions.None)[0] + "/?q=LTX&c=2_2";
-            }
+            Dictionary<string, object> item = ParseJavdbDetail(html, baseUrl + "/v/" + vid, dry, ref covers);
+            if (item == null) { skipped++; continue; }
+            string code = Val(item, "code");
+            if (string.IsNullOrEmpty(code)) { skipped++; continue; }
 
             if (known.Contains(code))
             {
-                if (!dry && RefreshExisting(localItems, code, title, date, score, votes, shot)) refreshed++;
+                if (!dry && RefreshExistingFull(localItems, item)) refreshed++;
                 continue;
-            }
-
-            var item = NewItemTemplate(code, title);
-            item["cover"] = string.IsNullOrEmpty(coverOrig) ? "" : LocalizeCover(coverOrig, url, ref covers, dry);
-            item["date"] = date;
-            item["rawScore"] = score;
-            item["score"] = score;
-            item["shot"] = shot;
-            item["title"] = title;
-            item["title_zh"] = title;
-            item["url"] = url;
-            item["votes"] = votes;
-            item["_source"] = "ltx:demosaic";
-
-            // Nyaa 种子链接直接落到 link 字段，方便下载器联动
-            foreach (var n in nyaa)
-            {
-                if (n["code"] != code) continue;
-                string link = n["link"];
-                if (!string.IsNullOrEmpty(link))
-                {
-                    item["link"] = link;
-                    item["linkType"] = link.StartsWith("magnet:", StringComparison.OrdinalIgnoreCase) ? "magnet" : "ed2k";
-                    item["linkPending"] = false;
-                    item["size"] = n["size"];
-                    item["_source"] = "nyaa:ltx+demosaic";
-                }
-                break;
             }
 
             fresh.Add(item);
@@ -369,113 +329,155 @@ class JasnaLocalServer
         }
     }
 
-    static Dictionary<string, object> BuildJavdbMeta()
+    static List<string> CollectJavdbVids()
     {
-        var result = new Dictionary<string, object>(StringComparer.OrdinalIgnoreCase);
-        var pages = new List<string>();
-        foreach (string path in JavPaths)
+        var result = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (string path in JavListPaths)
         {
             foreach (string b in JavBases)
             {
                 try
                 {
-                    string html = Encoding.UTF8.GetString(HttpGet(b + path, 30000));
-                    if (html.Length > 20000) { pages.Add(html); break; }
+                    string html = Encoding.UTF8.GetString(HttpGet(b + path, 30000, "over18=1"));
+                    if (html.Length <= 20000) continue;
+                    foreach (Match m in Regex.Matches(html, @"href=""/v/([A-Za-z0-9]{5,10})"""))
+                    {
+                        string vid = m.Groups[1].Value;
+                        if (seen.Add(vid)) result.Add(vid);
+                    }
+                    break;
                 }
                 catch { }
             }
         }
-        if (pages.Count == 0) return result;
-
-        Regex cardRe = new Regex(
-            @"<div class=""item"">\s*<a href=""/v/([A-Za-z0-9]{5,10})""[^>]*>(.*?)</a>",
-            RegexOptions.Singleline | RegexOptions.IgnoreCase);
-        Regex titleRe = new Regex(@"<div class=""video-title"">\s*<strong>(.*?)</strong>(.*?)</div>", RegexOptions.Singleline);
-        Regex coverRe = new Regex(@"<img[^>]+src=""(https://c\d+\.jdbstatic\.com/covers/[^""]+)""", RegexOptions.IgnoreCase);
-        Regex dateRe = new Regex(@"<div class=""meta"">\s*([0-9-]{8,10})", RegexOptions.Singleline);
-        Regex scoreRe = new Regex(@"([\d.]+)\s*分[,，]?\s*由\s*([\d,]+)\s*人評價", RegexOptions.Singleline);
-
-        foreach (string page in pages)
-        {
-            foreach (Match card in cardRe.Matches(page))
-            {
-                string vid = card.Groups[1].Value;
-                string body = card.Groups[2].Value;
-                string code = "", title = "";
-                Match tm = titleRe.Match(body);
-                if (tm.Success)
-                {
-                    code = StripTags(tm.Groups[1].Value).Trim().ToUpperInvariant();
-                    title = StripTags(tm.Groups[2].Value).Trim();
-                }
-                if (string.IsNullOrEmpty(code) || result.ContainsKey(code)) continue;
-                Match cm = coverRe.Match(body);
-                Match dm = dateRe.Match(body);
-                double score = 0; int votes = 0;
-                Match sm = scoreRe.Match(StripTags(body));
-                if (sm.Success)
-                {
-                    double.TryParse(sm.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out score);
-                    int.TryParse(sm.Groups[2].Value.Replace(",", ""), out votes);
-                }
-                var m = new Dictionary<string, object>();
-                m["title"] = title;
-                m["date"] = dm.Success ? dm.Groups[1].Value.Trim() : "";
-                m["score"] = score;
-                m["votes"] = votes;
-                m["url"] = JavBases[0] + "/v/" + vid;
-                m["_coverOrig"] = cm.Success ? HtmlDecode(cm.Groups[1].Value) : "";
-                result[code] = m;
-            }
-        }
         return result;
     }
 
-    static List<Dictionary<string, string>> ScrapeNyaaCandidates()
+    static Dictionary<string, object> ParseJavdbDetail(string html, string url, bool dry, ref int covers)
     {
-        var result = new List<Dictionary<string, string>>();
-        foreach (string url in NyaaUrls)
+        string code = "";
+        Match cm = Regex.Match(html, @"data-clipboard-text=""([^""]+)""");
+        if (cm.Success) code = HtmlDecode(cm.Groups[1].Value).Trim().ToUpperInvariant();
+        if (string.IsNullOrEmpty(code))
         {
-            try
-            {
-                string xml = Encoding.UTF8.GetString(HttpGet(url, 20000));
-                if (xml.IndexOf("<item>") < 0) continue;
-                foreach (Match block in Regex.Matches(xml, @"<item>[\s\S]*?</item>"))
-                {
-                    string title = XmlTag(block.Value, "title");
-                    string link = XmlTag(block.Value, "link");
-                    string size = "";
-                    Match sz = Regex.Match(block.Value, @"size[^<]*<[^>]*>([^<]+)");
-                    if (sz.Success) size = sz.Groups[1].Value.Trim();
-                    string code = ExtractCode(title);
-                    if (string.IsNullOrEmpty(code)) continue;
-                    var d = new Dictionary<string, string>();
-                    d["code"] = code; d["title"] = title; d["link"] = link; d["size"] = size;
-                    result.Add(d);
-                }
-                if (result.Count > 0) break;
-            }
-            catch { }
+            Match c2 = Regex.Match(html, @"<strong>\s*番號[:：]?\s*</strong>([\s\S]*?)</div>", RegexOptions.IgnoreCase);
+            if (c2.Success) code = NormalizeCode(StripTags(c2.Groups[1].Value));
         }
-        return result;
+        if (string.IsNullOrEmpty(code)) return null;
+
+        string title = "";
+        Match tm = Regex.Match(html, @"<strong class=""current-title"">([\s\S]*?)</strong>", RegexOptions.IgnoreCase);
+        if (tm.Success) title = StripTags(tm.Groups[1].Value).Trim();
+        if (string.IsNullOrEmpty(title))
+        {
+            Match t2 = Regex.Match(html, @"<h2[^>]*class=""[^""]*title[^""]*""[^>]*>([\s\S]*?)</h2>", RegexOptions.IgnoreCase);
+            if (t2.Success) title = StripTags(t2.Groups[1].Value).Trim();
+        }
+        if (string.IsNullOrEmpty(title)) return null;
+
+        string cover = "";
+        Match cov = Regex.Match(html, @"<img[^>]+src=""(https://c\d+\.jdbstatic\.com/covers/[^""]+)""", RegexOptions.IgnoreCase);
+        if (cov.Success) cover = HtmlDecode(cov.Groups[1].Value);
+
+        string date = FieldValue(html, "日期");
+        string director = FieldValue(html, "導演|导演");
+        string maker = FieldValue(html, "片商|發行商|发行商");
+        string series = FieldValue(html, "系列");
+
+        string genreText = FieldBlock(html, "類別|类别");
+        var genres = new List<string>();
+        foreach (Match g in Regex.Matches(StripTags(genreText), @"[^,，]+"))
+        {
+            string v = g.Value.Trim();
+            if (!string.IsNullOrEmpty(v) && !genres.Contains(v)) genres.Add(v);
+        }
+
+        string actorBlock = FieldBlock(html, "演員|演员");
+        var actors = new List<string>();
+        foreach (Match a in Regex.Matches(actorBlock, @"<a[^>]*>([\s\S]*?)</a>", RegexOptions.IgnoreCase))
+        {
+            string v = StripTags(a.Groups[1].Value).Trim();
+            if (!string.IsNullOrEmpty(v) && !actors.Contains(v)) actors.Add(v);
+        }
+        if (actors.Count == 0)
+        {
+            foreach (Match a in Regex.Matches(StripTags(actorBlock), @"[^\s,，]+"))
+            {
+                string v = a.Value.Trim();
+                if (!string.IsNullOrEmpty(v) && !actors.Contains(v)) actors.Add(v);
+            }
+        }
+
+        double score = 0; int votes = 0;
+        Match sm = Regex.Match(StripTags(html), @"([\d.]+)\s*分[,，]?\s*由\s*([\d,]+)\s*人評價");
+        if (sm.Success)
+        {
+            double.TryParse(sm.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out score);
+            int.TryParse(sm.Groups[2].Value.Replace(",", ""), out votes);
+        }
+
+        string shot = CheckDemosaic(code) == "yes" ? DemosaicBase + code + "-demosaic.jpeg" : "";
+        string subtitle = FindZhSubtitle(code);
+
+        var item = new Dictionary<string, object>();
+        item["actors"] = actors.ToArray();
+        item["added_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        item["code"] = code;
+        item["comments"] = 0;
+        item["cover"] = string.IsNullOrEmpty(cover) ? "" : LocalizeCover(cover, url, ref covers, dry);
+        item["date"] = date;
+        item["director"] = director;
+        item["genres"] = genres.ToArray();
+        item["likers"] = 0;
+        item["link"] = "";
+        item["linkPending"] = true;
+        item["linkType"] = "";
+        item["links"] = new object[0];
+        item["lists"] = 0;
+        item["maker"] = maker;
+        item["missing"] = false;
+        item["pending"] = true;
+        item["pending_links"] = new object[0];
+        item["people"] = 0;
+        item["rawScore"] = score;
+        item["score"] = score;
+        item["series"] = series;
+        item["shot"] = shot;
+        item["size"] = 0;
+        item["subtitle"] = subtitle;
+        item["title"] = title;
+        item["title_zh"] = title;
+        item["url"] = url;
+        item["votes"] = votes;
+        item["waiting"] = false;
+        item["_source"] = "javdb:detail";
+        return item;
     }
 
-    static string XmlTag(string xml, string tag)
+    static string FieldBlock(string html, string labels)
     {
-        Match m = Regex.Match(xml, @"<" + tag + @">([\s\S]*?)</" + tag + @">");
-        if (!m.Success) return "";
-        string s = m.Groups[1].Value;
-        Match cd = Regex.Match(s, @"<!\[CDATA\[([\s\S]*?)\]\]>");
-        if (cd.Success) s = cd.Groups[1].Value;
-        return HtmlDecode(s).Trim();
+        foreach (string label in labels.Split('|'))
+        {
+            Match m = Regex.Match(html, @"<strong>\s*" + label + @"\s*[:：]?\s*</strong>([\s\S]*?)</div>",
+                                  RegexOptions.IgnoreCase | RegexOptions.Singleline);
+            if (m.Success) return m.Groups[1].Value;
+        }
+        return "";
     }
 
-    static string ExtractCode(string title)
+    static string FieldValue(string html, string labels)
     {
-        Match m = Regex.Match(title ?? "", @"\b([A-Za-z]{2,6}[-_]?\d{2,5})\b");
-        if (!m.Success) return "";
-        return m.Groups[1].Value.Replace('_', '-').ToUpperInvariant();
+        return StripTags(FieldBlock(html, labels)).Trim();
     }
+
+    static string NormalizeCode(string s)
+    {
+        return Regex.Replace((s ?? "").ToLowerInvariant(), @"[^a-z0-9]", "");
+    }
+
+    // 去马赛克长图：原作者只把它当作可选 shot 字段，不用来过滤番号
+    const string DemosaicBase = "https://cf.javfree.me/HLIC/";
 
     // yes = 有去马赛克图；no = 明确 404；unreachable = 网络/代理问题
     static string CheckDemosaic(string code)
@@ -509,64 +511,93 @@ class JasnaLocalServer
         catch { return "unreachable"; }
     }
 
-    static Dictionary<string, object> NewItemTemplate(string code, string title)
+    static string FindZhSubtitle(string code)
     {
-        var item = new Dictionary<string, object>();
-        item["actors"] = new string[0];
-        item["added_at"] = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        item["code"] = code;
-        item["comments"] = 0;
-        item["cover"] = "";
-        item["date"] = "";
-        item["director"] = "";
-        item["genres"] = new string[0];
-        item["likers"] = 0;
-        item["link"] = "";
-        item["linkPending"] = true;
-        item["linkType"] = "";
-        item["links"] = new object[0];
-        item["lists"] = 0;
-        item["maker"] = "";
-        item["missing"] = false;
-        item["pending"] = true;
-        item["pending_links"] = new object[0];
-        item["people"] = 0;
-        item["rawScore"] = 0.0;
-        item["score"] = 0.0;
-        item["series"] = "";
-        item["shot"] = "";
-        item["size"] = 0;
-        item["subtitle"] = "";
-        item["title"] = title ?? "";
-        item["title_zh"] = title ?? "";
-        item["url"] = "";
-        item["votes"] = 0;
-        item["waiting"] = false;
-        return item;
+        string want = NormalizeCode(code);
+        if (string.IsNullOrEmpty(want)) return "";
+        try
+        {
+            string searchUrl = "https://www.subtitlecat.com/index.php?search=" + Uri.EscapeDataString(code);
+            string html = Encoding.UTF8.GetString(HttpGet(searchUrl, 15000));
+            var ups = new List<string>();
+            foreach (Match m in Regex.Matches(html, @"href=""(subs/[^""]+)"""))
+            {
+                string rel = HtmlDecode(m.Groups[1].Value);
+                string name = rel.Substring(rel.LastIndexOf('/') + 1);
+                if (!want.Contains(NormalizeCode(name))) continue;
+                if (name.EndsWith(".srt", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (Regex.IsMatch(name, @"zh[-_]?cn|zh[-_]?tw|chs|sehuatang", RegexOptions.IgnoreCase))
+                        return "https://www.subtitlecat.com/" + rel;
+                    continue;
+                }
+                ups.Add(rel);
+            }
+            int tries = 0;
+            foreach (string rel in ups)
+            {
+                if (tries >= 4) break;
+                tries++;
+                string page = Encoding.UTF8.GetString(HttpGet("https://www.subtitlecat.com/" + rel, 15000));
+                foreach (Match s in Regex.Matches(page, @"href=""([^""]+\.srt)""", RegexOptions.IgnoreCase))
+                {
+                    string srt = HtmlDecode(s.Groups[1].Value);
+                    string fname = srt.Substring(srt.LastIndexOf('/') + 1);
+                    if (!want.Contains(NormalizeCode(fname))) continue;
+                    if (Regex.IsMatch(fname, @"zh[-_]cn|zh[-_]tw|chs", RegexOptions.IgnoreCase))
+                        return srt.StartsWith("http", StringComparison.OrdinalIgnoreCase) ? srt : "https://www.subtitlecat.com" + srt;
+                }
+            }
+        }
+        catch { }
+        return "";
     }
 
-    static bool RefreshExisting(IList items, string code, string title, string date, double score, int votes, string shot)
+    static bool RefreshExistingFull(IList items, Dictionary<string, object> src)
     {
         bool changed = false;
+        string code = Val(src, "code");
         foreach (object o in items)
         {
             var d = o as Dictionary<string, object>;
             if (d == null || !d.ContainsKey("code")) continue;
             if (!string.Equals(Convert.ToString(d["code"]), code, StringComparison.OrdinalIgnoreCase)) continue;
-            if (!string.IsNullOrEmpty(title) && !string.Equals(Val(d, "title"), title, StringComparison.Ordinal))
-            { d["title"] = title; changed = true; }
-            if (!string.IsNullOrEmpty(date) && !string.Equals(Val(d, "date"), date, StringComparison.Ordinal))
-            { d["date"] = date; changed = true; }
-            double oldScore = 0; int oldVotes = 0;
+
+            string[] textKeys = new string[] { "title", "title_zh", "date", "maker", "director", "series", "cover", "shot", "subtitle", "url" };
+            foreach (string key in textKeys)
+            {
+                string v = Val(src, key);
+                if (!string.IsNullOrEmpty(v) && !string.Equals(Val(d, key), v, StringComparison.Ordinal))
+                { d[key] = v; changed = true; }
+            }
+            double score = 0, oldScore = 0; int votes = 0, oldVotes = 0;
+            double.TryParse(Val(src, "score"), NumberStyles.Any, CultureInfo.InvariantCulture, out score);
+            int.TryParse(Val(src, "votes"), out votes);
             double.TryParse(Val(d, "score"), NumberStyles.Any, CultureInfo.InvariantCulture, out oldScore);
             int.TryParse(Val(d, "votes"), out oldVotes);
             if (score > 0 && Math.Abs(oldScore - score) > 0.001) { d["score"] = score; d["rawScore"] = score; changed = true; }
             if (votes > 0 && votes != oldVotes) { d["votes"] = votes; changed = true; }
-            if (!string.IsNullOrEmpty(shot) && !string.Equals(Val(d, "shot"), shot, StringComparison.Ordinal))
-            { d["shot"] = shot; changed = true; }
+
+            string[] listKeys = new string[] { "actors", "genres" };
+            foreach (string key in listKeys)
+            {
+                string v = JoinList(src, key);
+                if (!string.IsNullOrEmpty(v) && !string.Equals(JoinList(d, key), v, StringComparison.Ordinal))
+                { d[key] = src[key]; changed = true; }
+            }
             break;
         }
         return changed;
+    }
+
+    static string JoinList(Dictionary<string, object> d, string key)
+    {
+        if (d == null || !d.ContainsKey(key) || d[key] == null) return "";
+        Array arr = d[key] as Array;
+        if (arr == null) return Convert.ToString(d[key]);
+        var parts = new List<string>();
+        foreach (object o in arr) parts.Add(Convert.ToString(o));
+        return string.Join(",", parts.ToArray());
     }
 
     static string Val(Dictionary<string, object> d, string key)
@@ -626,6 +657,25 @@ class JasnaLocalServer
             catch (Exception ex) { Log("拉取远端数据失败 (" + new Uri(urls[i]).Host + "): " + ex.Message); }
         }
         return "";
+    }
+
+    static byte[] HttpGet(string url, int timeout, string cookie)
+    {
+        var req = (HttpWebRequest)WebRequest.Create(url);
+        req.Method = "GET";
+        req.Timeout = timeout;
+        req.ReadWriteTimeout = timeout;
+        req.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/157.0.0.0 Safari/537.36";
+        req.Accept = "text/html,application/xhtml+xml,application/json,*/*;q=0.8";
+        req.Headers["Accept-Language"] = "zh-CN,zh;q=0.9";
+        if (!string.IsNullOrEmpty(cookie)) req.Headers["Cookie"] = cookie;
+        if (!string.IsNullOrEmpty(ProxyUrl)) req.Proxy = new WebProxy(ProxyUrl);
+        using (var resp = (HttpWebResponse)req.GetResponse())
+        using (var ms = new MemoryStream())
+        {
+            resp.GetResponseStream().CopyTo(ms);
+            return ms.ToArray();
+        }
     }
 
     static byte[] HttpGet(string url, int timeout)
